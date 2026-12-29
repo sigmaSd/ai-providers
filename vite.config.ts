@@ -5,6 +5,7 @@
 //   vp pack    dist/: index.mjs and bridge.mjs with their types, and webview.js, everything in one script
 
 import { defineConfig } from "vite-plus";
+import { notices } from "./tools/notices.ts";
 
 const stub = new URL("./src/stub.ts", import.meta.url).pathname;
 
@@ -36,7 +37,8 @@ export default defineConfig({
       platform: "browser",
       target: "chrome110",
       minify: true,
-      clean: ["dist/webview.js"],
+      clean: ["dist/webview.*"],
+      plugins: [notices()],
       dts: false,
       outputOptions: { entryFileNames: "[name].js" },
       // what the library only reaches for in Node: files, and logins kept on a computer (AWS profiles, gcloud)

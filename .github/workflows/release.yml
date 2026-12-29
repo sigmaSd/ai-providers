@@ -37,8 +37,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/*.tgz \
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/*.tgz dist/webview.js dist/webview.LICENSES.txt \
             --title "ai-providers ${GITHUB_REF_NAME#v}" --notes-file "docs/releases/$GITHUB_REF_NAME.md"
       - name: Publish to npm
         if: vars.NPM_PUBLISH == 'true'
-        run: npm publish "$RUNNER_TEMP"/*.tgz --access public
+        run: |
+          name=$(node -p 'require("./package.json").name')
+          version=$(node -p 'require("./package.json").version')
+          if npm view "$name@$version" version >/dev/null 2>&1; then
+            echo "$name@$version is on npm already"
+          else
+            npm publish "$RUNNER_TEMP"/*.tgz --access public
+          fi

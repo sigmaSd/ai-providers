@@ -23,13 +23,12 @@ for await (const chunk of answer) console.log(chunk.choices[0]?.delta.content ??
 
 ## Get it
 
-Not on npm yet: build the package and install the file it makes.
-
 ```bash
-git clone https://github.com/sigmaSd/ai-providers && cd ai-providers
-vp install
-vp pm pack
+npm install @sigmasd/ai-providers
 ```
+
+For a page or a WebView without a build step, take `dist/webview.js` out of the package (or off a
+[release](https://github.com/sigmaSd/ai-providers/releases)): [src/bridge.ts](src/bridge.ts) says how to talk to it.
 
 ## Build
 
@@ -44,4 +43,5 @@ opens a pull request, or an issue when something breaks.
 
 ## License
 
-MIT. opencode's library and the models.dev list are MIT too.
+MIT. opencode's library and the models.dev list are MIT too; `webview.LICENSES.txt` has the licenses of the code inside
+`webview.js`.
