@@ -61,7 +61,7 @@
     "prepack": "vp pack"
   },
   "dependencies": {
-    "@opencode/ai": "2.6.6"
+    "@opencode/ai": "2.6.7"
   },
   "devDependencies": {
     "@types/node": "^24.19.5",
