@@ -105,3 +105,68 @@ test("bridge: cancelling aborts the app's fetch; a network failure and a wrong c
   a.say({ t: "call", id: "x", method: "nothing", args: [] });
   expect(await a.until("x", ["error"])).toMatchObject({ error: { code: "failed" } });
 });
+
+/** The library's end alone: what it posts, and a way to talk to it. */
+function bare() {
+  const sent: ToApp[] = [];
+  const port: Port = { onmessage: null, postMessage: (t) => void sent.push(JSON.parse(t) as ToApp) };
+  serve(port, catalog);
+  return {
+    sent,
+    say: (m: ToLibrary) => port.onmessage?.({ data: JSON.stringify(m) }),
+    until: async <T extends ToApp["t"]>(t: T, id?: string) => {
+      for (let i = 0; i < 300; i++) {
+        const m = sent.find((x) => x.t === t && (id === undefined || x.id === id));
+        if (m) return m as Extract<ToApp, { t: T }>;
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      throw new Error(`no ${t}: ${JSON.stringify(sent).slice(0, 500)}`);
+    },
+  };
+}
+const groq = (id: string) => ask(id, "groq", { GROQ_API_KEY: "KEY" }, "m");
+
+test("bridge: a chat stopped at any moment before its request leaves none behind", async () => {
+  for (let turns = 0; turns < 60; turns++) {
+    const b = bare();
+    b.say(groq("1"));
+    for (let i = 0; i < turns; i++) await Promise.resolve();
+    b.say({ t: "cancel", id: "1" });
+    expect(await b.until("error", "1")).toMatchObject({ error: { code: "cancelled" } });
+    await new Promise((r) => setTimeout(r, 5));
+    const count = (t: string) => b.sent.filter((m) => m.t === t).length;
+    expect(count("abort"), `after ${turns} turns`).toBe(count("fetch"));
+  }
+});
+
+test("bridge: what makes no sense from the app fails the chat rather than leave it waiting", async () => {
+  const nonsense: ((id: string) => ToLibrary[])[] = [
+    (id) => [{ t: "end", id }],
+    (id) => [{ t: "head", id, status: 600, headers: [] }],
+    (id) => [{ t: "head", id, status: 200, headers: [["bad name", "x"]] }],
+    (id) => [
+      { t: "head", id, status: 200, headers: [["content-type", "text/event-stream"]] },
+      { t: "data", id, data: "%%%" },
+    ],
+  ];
+  for (const say of nonsense) {
+    const b = bare();
+    b.say(groq("1"));
+    const { id, call } = await b.until("fetch");
+    expect(call).toBe("1");
+    for (const m of say(id)) b.say(m);
+    expect((await b.until("error", "1")).error.code).toBe("network");
+  }
+});
+
+test("bridge: a request nobody reads to its end is stopped, and a ping is answered during a chat", async () => {
+  const b = bare();
+  b.say({ t: "call", id: "1", method: "check", args: ["mistral", { MISTRAL_API_KEY: "KEY" }] });
+  const { id } = await b.until("fetch");
+  b.say({ t: "head", id, status: 200, headers: [] });
+  expect((await b.until("value", "1")).value).toBe(true);
+  expect((await b.until("abort")).id).toBe(id);
+  b.say(groq("2"));
+  b.say({ t: "call", id: "3", method: "ping", args: [] });
+  expect((await b.until("value", "3")).value).toBe(true);
+});

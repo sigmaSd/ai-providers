@@ -13,8 +13,8 @@ export interface CatalogModel {
   input?: string[];
   /** false: it refuses a temperature. */
   temperature?: false;
-  /** Costs nothing at this provider (limits may apply). */
-  free?: true;
+  /** Costs nothing at this provider (limits may apply). false: it does, though its name says it's free. */
+  free?: boolean;
   /** How its thinking is set: named efforts, a budget of tokens [least, most], or only on and off. */
   thinking?: { efforts?: string[]; budget?: [number, number]; toggle?: true };
   /** When it differs from its provider's: the API it answers on, and the address. */

@@ -3,10 +3,12 @@
 #   it doesn't                                          → an issue with the error (a comment on it while it stays open),
 #                                                         closed by the first run that works again
 #
-# Two jobs, as the first runs code nobody here has read yet: it can only read the repository, and hands over a patch.
-# The second runs none of that code, and takes from the patch only the three files an update changes.
+# Three jobs, as the second runs code nobody here has read yet:
+#   take   makes the patch (the new version, the list), running none of that code
+#   try    tests exactly that patch; it can only read the repository, and what it does to its copy goes nowhere
+#   tell   writes the pull request from take's patch, or the issue; it runs none of that code either
 #
-# A version is taken 3 days after its release at the earliest (pnpm-workspace.yaml, minimumReleaseAge). The second job
+# A version is taken 3 days after its release at the earliest (pnpm-workspace.yaml, minimumReleaseAge). The last job
 # needs Settings → Actions → General → "Allow GitHub Actions to create and approve pull requests". GitHub turns the
 # schedule off after 60 days without a commit, and writes to say so.
 # Actions are pinned by commit (supply-chain safety), with their version in a comment.
@@ -19,9 +21,9 @@ permissions: {}
 concurrency:
   group: update
 jobs:
-  try:
+  take:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -35,8 +37,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+          package-manager-cache: false
       - name: Today's list, and the newest version
         id: versions
         run: |
@@ -44,17 +45,19 @@ jobs:
           exec > >(tee -a "$RUNNER_TEMP/out/log.txt") 2>&1
           version() { node -p 'require("./package.json").dependencies["@opencode/ai"]'; }
           from=$(version)
+          cp src/catalog.json "$RUNNER_TEMP/before.json"
           node tools/catalog.ts
-          pnpm update --latest @opencode/ai
+          # (the lockfile only: nothing is installed, so nothing of it can run)
+          pnpm update --latest --lockfile-only --ignore-scripts @opencode/ai
           to=$(version)
           echo "@opencode/ai $from → $to"
           echo "from=$from" >> "$GITHUB_OUTPUT"
           echo "to=$to" >> "$GITHUB_OUTPUT"
+          [[ "$to" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version to take: $to"; exit 1; }
+          # package.json may change by that one version
+          test "$(git diff --numstat -- package.json | cut -f1,2 | tr '\t' ' ')" = "$([ "$from" = "$to" ] || echo "1 1")"
           git diff --binary -- package.json pnpm-lock.yaml src/catalog.json > "$RUNNER_TEMP/out/update.patch"
-      - name: Does everything still work?
-        run: |
-          exec > >(tee -a "$RUNNER_TEMP/out/log.txt") 2>&1
-          pnpm exec vp check && pnpm exec vp test && pnpm pack
+          node tools/addresses.ts "$RUNNER_TEMP/before.json" src/catalog.json > "$RUNNER_TEMP/out/addresses.md"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -63,8 +66,45 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  try:
+    needs: take
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1 (pnpm version: package.json packageManager)
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: update
+          path: ${{ runner.temp }}/in
+      - name: Does everything still work?
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          exec > >(tee -a "$RUNNER_TEMP/out/tried.txt") 2>&1
+          if [ -s "$RUNNER_TEMP/in/update.patch" ]; then git apply "$RUNNER_TEMP/in/update.patch"; fi
+          pnpm install --frozen-lockfile
+          pnpm exec vp check
+          pnpm exec vp test
+          pnpm pack --pack-destination "$RUNNER_TEMP/pack"
+          node tools/try-package.ts "$RUNNER_TEMP"/pack/*.tgz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: tried
+          path: ${{ runner.temp }}/out
+          if-no-files-found: ignore
+          retention-days: 14
+
   tell:
-    needs: try
+    needs: [take, try]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -76,8 +116,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       TITLE: The weekly update doesn't work
-      FROM: ${{ needs.try.outputs.from }}
-      TO: ${{ needs.try.outputs.to }}
+      FROM: ${{ needs.take.outputs.from }}
+      TO: ${{ needs.take.outputs.to }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -85,6 +125,11 @@ jobs:
         with:
           name: update
           path: ${{ runner.temp }}/out
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: tried
+          path: ${{ runner.temp }}/tried
       - name: It doesn't work, an issue
         if: needs.try.result != 'success'
         run: |
@@ -92,7 +137,7 @@ jobs:
             echo "With @opencode/ai ${TO:-?} (now: ${FROM:-?}) and today's models.dev list, [this run]($RUN) failed. Its last lines:"
             echo
             echo '~~~~~~text'
-            tail -n 60 "$RUNNER_TEMP/out/log.txt" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g; s/~~~~~~/~ ~ ~/g' | cut -c1-400 || true
+            cat "$RUNNER_TEMP/out/log.txt" "$RUNNER_TEMP/tried/tried.txt" 2>/dev/null | tail -n 60 | sed 's/\x1b\[[0-9;]*m//g; s/~~~~~~/~ ~ ~/g' | cut -c1-400 || true
             echo '~~~~~~'
           } > "$RUNNER_TEMP/body.md"
           open=$(gh issue list --state open --search "in:title \"$TITLE\"" --json number --jq '.[0].number // empty')
@@ -108,7 +153,7 @@ jobs:
             gh issue close "$n" --comment "[This run]($RUN) works."
           done
       - name: A new version that works, a pull request
-        if: needs.try.result == 'success' && needs.try.outputs.from != needs.try.outputs.to
+        if: needs.try.result == 'success' && needs.take.outputs.from != needs.take.outputs.to
         run: |
           git apply --include=package.json --include=pnpm-lock.yaml --include=src/catalog.json "$RUNNER_TEMP/out/update.patch"
           git config user.name "github-actions[bot]"
@@ -121,6 +166,7 @@ jobs:
 
           What changed in it: https://github.com/anomalyco/opencode/commits/dev/packages/ai"
           body=$(echo "$body" | sed 's/^ *//')
+          body+=$'\n\n'$(cut -c1-300 "$RUNNER_TEMP/out/addresses.md" | head -n 100)
           if [ -n "$(gh pr list --head update/opencode-ai --state open --json number --jq '.[].number')" ]; then
             gh pr edit update/opencode-ai --title "$title" --body "$body"
           else

@@ -1,4 +1,5 @@
-# Every push and pull request: format, lint, types (vp check), the tests, and the package npm would get.
+# Every push and pull request: format, lint, types (vp check), the tests, and the package npm would get, installed and
+# used as an app would.
 # Actions are pinned by commit (supply-chain safety), with their version in a comment.
 name: Check
 on:
@@ -24,4 +25,5 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm exec vp check
       - run: pnpm exec vp test
-      - run: pnpm pack
+      - run: pnpm pack --pack-destination "$RUNNER_TEMP"
+      - run: node tools/try-package.ts "$RUNNER_TEMP"/*.tgz

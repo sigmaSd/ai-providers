@@ -1,7 +1,7 @@
 {
   "name": "@sigmasd/ai-providers",
   "version": "0.1.1",
-  "description": "Any AI provider through one chat format: pick a provider, list its models, chat. Runs in Node, in a browser and in an Android WebView.",
+  "description": "AI providers through one chat format: pick a provider, list its models, chat. Runs in Node, in a browser and in an Android WebView.",
   "keywords": [
     "ai",
     "anthropic",

@@ -44,21 +44,54 @@ const chats = (m: SourceModel) => {
   );
 };
 
+/** Whether an entry is one: the list comes from the network, and is kept. */
+const isModel = (m: unknown): m is SourceModel => {
+  const it = m as SourceModel | null;
+  return (
+    typeof it?.id === "string" && it.id.trim() !== "" && it.id.length < 300 && typeof it.name === "string"
+  );
+};
+
+const isProvider = (p: unknown): p is SourceProvider => {
+  const it = p as SourceProvider | null;
+  return (
+    typeof it?.id === "string" &&
+    typeof it.name === "string" &&
+    typeof it.npm === "string" &&
+    Array.isArray(it.env) &&
+    typeof it.models === "object" &&
+    it.models !== null
+  );
+};
+
+const tokens = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) > 0;
+
+/** Its price: nothing at all, something, or unknown. A router's, whose 0 isn't one, is left unsaid. */
+function free(m: SourceModel): boolean | undefined {
+  const { input, output } = m.cost ?? {};
+  if ((input ?? 0) > 0 || (output ?? 0) > 0) return false;
+  return input === 0 && output === 0 && !routes(m) ? true : undefined;
+}
+
 function model(m: SourceModel): CatalogModel {
-  const effort = m.reasoning_options?.find((o) => o.type === "effort")?.values;
+  const costs = free(m);
+  const effort = m.reasoning_options
+    ?.find((o) => o.type === "effort")
+    ?.values?.filter((v) => typeof v === "string");
   const budget = m.reasoning_options?.find((o) => o.type === "budget_tokens");
   const toggle = m.reasoning_options?.some((o) => o.type === "toggle");
   return {
     id: m.id,
     ...(m.name !== m.id && { name: m.name }),
-    ...(m.limit?.context && { context: m.limit.context }),
-    ...(m.limit?.output && { output: m.limit.output }),
+    ...(tokens(m.limit?.context) && { context: m.limit.context }),
+    ...(tokens(m.limit?.output) && { output: m.limit.output }),
     ...(m.tool_call && { tools: true }),
     ...(m.modalities?.input?.some((i) => i !== "text") && {
       input: m.modalities.input.filter((i) => i !== "text"),
     }),
     ...(m.temperature === false && { temperature: false }),
-    ...(m.cost?.input === 0 && m.cost.output === 0 && !routes(m) && { free: true }),
+    // (a price is only worth saying where the name claims there is none)
+    ...((costs || (costs === false && /\bfree\b/i.test(m.id))) && { free: costs }),
     ...((effort || budget || toggle) && {
       thinking: {
         ...(effort && { efforts: effort }),
@@ -73,7 +106,8 @@ function model(m: SourceModel): CatalogModel {
 
 /** The catalog in what models.dev answers. */
 export function fromModelsDev(source: unknown): Catalog {
-  const providers: CatalogProvider[] = Object.values(source as Record<string, SourceProvider>)
+  const providers: CatalogProvider[] = Object.values(source as Record<string, unknown>)
+    .filter(isProvider)
     .map((p) => ({
       id: p.id,
       name: p.name,
@@ -81,7 +115,7 @@ export function fromModelsDev(source: unknown): Catalog {
       ...(p.api && { api: p.api }),
       env: p.env,
       ...(p.doc && { doc: p.doc }),
-      models: Object.values(p.models).filter(chats).map(model),
+      models: Object.values(p.models).filter(isModel).filter(chats).map(model),
     }))
     .filter((p) => p.models.length > 0)
     .sort((a, b) => a.name.localeCompare(b.name, "en"));
@@ -95,8 +129,6 @@ export function fromModelsDev(source: unknown): Catalog {
  */
 export function refreshed(known: Catalog, source: unknown): Catalog {
   const fresh = fromModelsDev(source);
-  // (half of them gone is a list cut short, or something else altogether)
-  if (fresh.providers.length < known.providers.length / 2) throw new Error("models.dev gave no usable list");
   const now = new Map(fresh.providers.map((p) => [p.id, p]));
   const providers = known.providers.map((p) => {
     const f = now.get(p.id);
@@ -105,6 +137,10 @@ export function refreshed(known: Catalog, source: unknown): Catalog {
     const models = f.models.filter((m) => (!m.npm && !m.api) || places.has(place(m)));
     return models.length > 0 ? { ...p, models } : p;
   });
+  // (half of them gone is a list cut short, or something else altogether)
+  const count = (list: CatalogProvider[]) => list.reduce((n, p) => n + p.models.length, 0);
+  if (fresh.providers.length < known.providers.length / 2 || count(providers) < count(known.providers) / 2)
+    throw new Error("models.dev gave no usable list");
   return { updated: fresh.updated, providers };
 }
 

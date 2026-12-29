@@ -21,6 +21,7 @@ import {
   openToAll,
   ProviderError,
   route,
+  secrets,
   type Settings,
   supported,
   trial,
@@ -48,8 +49,10 @@ export interface ProviderInfo {
   keyless?: true;
 }
 
-export type ModelInfo = Omit<CatalogModel, "npm" | "api" | "thinking" | "free"> & {
+export type ModelInfo = Omit<CatalogModel, "npm" | "api" | "thinking" | "free" | "tools"> & {
   name: string;
+  /** Whether it can call tools; missing for a model the catalog doesn't know. */
+  tools?: boolean;
   /** It costs nothing. */
   free?: true;
   /** What `reasoning_effort` takes for it, "none" when its thinking can be turned off. Missing: nothing to choose. */
@@ -57,11 +60,12 @@ export type ModelInfo = Omit<CatalogModel, "npm" | "api" | "thinking" | "free"> 
 };
 
 function info(provider: CatalogProvider, model: CatalogModel): ModelInfo {
-  const { npm: _npm, api: _api, thinking: _thinking, free: _free, ...rest } = model;
+  const { npm: _npm, api: _api, thinking: _thinking, free: _free, tools, ...rest } = model;
   const choices = efforts(provider, model);
   return {
     ...rest,
     name: model.name ?? model.id,
+    ...(provider.models.includes(model) && { tools: tools === true }),
     ...(isFree(provider, model) && { free: true as const }),
     ...(choices && { efforts: choices }),
   };
@@ -69,12 +73,32 @@ function info(provider: CatalogProvider, model: CatalogModel): ModelInfo {
 
 export interface Options {
   catalog: Catalog;
-  /** Sends every request; the platform's own when missing. */
+  /** Sends every request; the platform's own when missing. One that ignores `redirect: "error"` must not follow them. */
   fetch?: typeof fetch;
 }
 
+/** More than this of what a provider says of a failure is a page of its site, not a reason. */
+const LONGEST = 1000;
+
+/** [e] without the user's keys: a provider may repeat the one it refuses, and an app shows and keeps what it says. */
+function clean(e: unknown, provider: CatalogProvider, settings: Settings): unknown {
+  if (!(e instanceof Error)) return e;
+  let message = e.message;
+  for (const s of secrets(provider, settings)) message = message.replaceAll(s, "[key]");
+  if (message.length > LONGEST) message = message.slice(0, LONGEST) + "…";
+  if (message === e.message) return e;
+  if (!(e instanceof ChatError)) return new Error(message);
+  return new ChatError(e.code, message, {
+    retryable: e.retryable,
+    ...(e.status !== undefined && { status: e.status }),
+    ...(e.retryAfterMs !== undefined && { retryAfterMs: e.retryAfterMs }),
+  });
+}
+
 export function createProviders(options: Options) {
-  const send = options.fetch ?? globalThis.fetch.bind(globalThis);
+  const base = options.fetch ?? globalThis.fetch.bind(globalThis);
+  // A key stays where it was sent: browsers and Node take only some of the headers that hold one off a redirect
+  const send: typeof fetch = (input, init) => base(input, { ...init, redirect: "error" });
   let catalog = options.catalog;
   const index = () => new Map(catalog.providers.map((p) => [p.id, p]));
   let byId = index();
@@ -129,12 +153,14 @@ export function createProviders(options: Options) {
         headers: { accept: "application/json", ...(key && { authorization: `Bearer ${key}` }) },
         ...(live.signal && { signal: live.signal }),
       });
-      if (!response.ok)
+      if (!response.ok) {
+        await response.body?.cancel();
         throw new ChatError(
           response.status === 401 || response.status === 403 ? "authentication" : "provider",
           `${provider.name} answered ${response.status} when asked for its models`,
           { status: response.status, retryable: response.status >= 500 || response.status === 429 },
         );
+      }
       const list = (await response.json()) as { data?: { id: string }[] } | { id: string }[];
       const rows = Array.isArray(list) ? list : (list.data ?? []);
       const details = new Map(known.map((m) => [m.id, m]));
@@ -150,7 +176,8 @@ export function createProviders(options: Options) {
       const ask = trial(provider, settings);
       if (!ask) return false;
       const response = await send(ask.url, { headers: ask.headers, ...(signal && { signal }) });
-      const said = response.ok ? "" : await response.text();
+      const said = response.status === 400 ? await response.text() : "";
+      if (!said) await response.body?.cancel();
       // (Google and xAI answer 400)
       if (
         response.status === 401 ||
@@ -173,18 +200,20 @@ export function createProviders(options: Options) {
         headers: { accept: "application/json" },
         ...(signal && { signal }),
       });
-      if (!response.ok)
+      if (!response.ok) {
+        await response.body?.cancel();
         throw new ChatError("provider", `models.dev answered ${response.status}`, {
           status: response.status,
           retryable: true,
         });
+      }
       catalog = refreshed(catalog, await response.json());
       byId = index();
       return catalog;
     },
 
     /** Asks [body].model of a provider; the answer comes chunk by chunk. A model the catalog doesn't know is asked as it is. */
-    chat(
+    async *chat(
       id: string,
       settings: Settings,
       body: ChatRequest & { model: string },
@@ -193,7 +222,11 @@ export function createProviders(options: Options) {
       const provider = find(id);
       const entry = provider.models.find((m) => m.id === body.model) ?? { id: body.model };
       const model = route(provider, entry, settings);
-      return chat(body, { provider, entry, model }, { fetch: send, ...(signal && { signal }) });
+      try {
+        yield* chat(body, { provider, entry, model }, { fetch: send, ...(signal && { signal }) });
+      } catch (e) {
+        throw signal?.aborted ? e : clean(e, provider, settings);
+      }
     },
   };
 }

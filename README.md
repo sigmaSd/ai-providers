@@ -1,14 +1,16 @@
 # ai-providers
 
-Any AI provider through one chat format, for any app. Pick a provider, list its models, chat: the request and the
+AI providers through one chat format, for any app. Pick a provider, list its models, chat: the request and the
 answer are the usual Chat Completions ones, whichever API the provider speaks. It runs in Node, in a browser page and in
 an Android WebView, on [opencode's AI library](https://github.com/anomalyco/opencode/tree/dev/packages/ai) and the
 [models.dev](https://models.dev) list.
 
-- More than 300 providers, each with the settings it needs (usually one key), and which models are free
+- More than 300 providers, each with the settings it needs (usually one key), and which models are free. Each kind of
+  API is tested against a stand-in; real answers were tried with Kilo only, so please say when one misbehaves
 - Streaming, tools, pictures, thinking, usage, stopping, and errors an app can act on
 - Kilo's free models with no key
-- The list of models refreshes itself when asked; a key only ever goes to an address that came with the library
+- The list of models refreshes itself when asked; a key only ever goes to an address that came with the library, never
+  after a redirect, and never into an error
 - `webview.js`: everything in one script behind a message channel, the app doing the networking
 
 ```ts
@@ -20,6 +22,10 @@ ai.providers(); // who there is, and what each needs
 const answer = ai.chat("kilo", {}, { model: "kilo-auto/free", messages: [{ role: "user", content: "Hello" }] });
 for await (const chunk of answer) console.log(chunk.choices[0]?.delta.content ?? "");
 ```
+
+Good to know, as in the usual format: a tool call's arguments are what the model wrote, so parse them, and run the call
+only when `finish_reason` is `tool_calls`. Send `provider_state` back with the answer it came with (it is ignored once the
+text, the model or the provider changed). System messages after the first ones reach most providers as marked user text.
 
 ## Get it
 

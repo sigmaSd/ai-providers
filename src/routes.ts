@@ -7,7 +7,7 @@ import { anthropicCompatible } from "@opencode/ai/providers/anthropic-compatible
 import { anthropic } from "@opencode/ai/providers/anthropic";
 import { azure } from "@opencode/ai/providers/azure";
 import { cerebras } from "@opencode/ai/providers/cerebras";
-import { cloudflareAIGateway } from "@opencode/ai/providers/cloudflare-ai-gateway";
+import { model as cloudflareModel } from "@opencode/ai/providers/cloudflare-ai-gateway";
 import { cohere } from "@opencode/ai/providers/cohere";
 import { deepinfra } from "@opencode/ai/providers/deepinfra";
 import { google } from "@opencode/ai/providers/google";
@@ -38,7 +38,12 @@ export interface Field {
 
 /** An error the user can do something about, before anything is sent. */
 export class ProviderError extends Error {
-  readonly code: "missing_setting" | "unsupported_provider" | "unknown_provider";
+  readonly code:
+    | "missing_setting"
+    | "invalid_setting"
+    | "invalid_model"
+    | "unsupported_provider"
+    | "unknown_provider";
   constructor(code: ProviderError["code"], message: string) {
     super(message);
     this.code = code;
@@ -117,7 +122,7 @@ const compatible: Make = ({ provider, model, key, api }) => {
 
 /** Azure's two catalogs name the same setting differently. */
 const resource = (settings: Settings) =>
-  settings["AZURE_RESOURCE_NAME"] ?? settings["AZURE_COGNITIVE_SERVICES_RESOURCE_NAME"] ?? "";
+  (settings["AZURE_RESOURCE_NAME"] ?? settings["AZURE_COGNITIVE_SERVICES_RESOURCE_NAME"] ?? "").trim();
 
 /** How each package's API is reached. A package that isn't here can't be used (supported()). */
 const MAKE: Record<string, Make> = {
@@ -153,20 +158,33 @@ const MAKE: Record<string, Make> = {
   "@ai-sdk/azure": ({ model, key, settings }) =>
     azure({ apiKey: key, resourceName: resource(settings) }).model(model.id),
   "@ai-sdk/amazon-bedrock": ({ model, key, settings }) =>
-    amazonBedrock({ apiKey: key, auth: "bearer", region: settings["AWS_REGION"] ?? "" }).model(model.id),
+    amazonBedrock({ apiKey: key, auth: "bearer", region: settings["AWS_REGION"]?.trim() ?? "" }).model(
+      model.id,
+    ),
   "ai-gateway-provider": ({ model, key, settings }) =>
-    cloudflareAIGateway({
-      accountId: settings["CLOUDFLARE_ACCOUNT_ID"] ?? "",
-      gatewayId: settings["CLOUDFLARE_GATEWAY_ID"] ?? "",
+    cloudflareModel(model.id, {
+      accountId: settings["CLOUDFLARE_ACCOUNT_ID"]?.trim() ?? "",
+      gatewayId: settings["CLOUDFLARE_GATEWAY_ID"]?.trim() ?? "",
       apiKey: key,
-    }).model(model.id),
+    }),
   "@ai-sdk/perplexity": compatible,
   "@aihubmix/ai-sdk-provider": compatible,
 };
 
+/** The package that reaches [model]. Cloudflare's gateway takes its own key and names on every API, whatever its models say. */
+const npmOf = (provider: CatalogProvider, model: CatalogModel) =>
+  provider.npm === "ai-gateway-provider" ? provider.npm : (model.npm ?? provider.npm);
+
+/** The APIs that put the model's id in the address. */
+const IN_ADDRESS = new Set(["@ai-sdk/google", "@ai-sdk/google-vertex", "@ai-sdk/amazon-bedrock"]);
+
+/** Whether an id could change the address it's put in. */
+const strays = (id: string) => /[?#%\\\s]|(^|\/)\.{1,2}(\/|$)/.test(id);
+
 /** Whether [model] of [provider] can be used here: its API is known, and its address needs nothing fields() doesn't ask. */
 export function supported(provider: CatalogProvider, model: CatalogModel): boolean {
-  if (!((model.npm ?? provider.npm) in MAKE)) return false;
+  const npm = npmOf(provider, model);
+  if (!(npm in MAKE) || (IN_ADDRESS.has(npm) && strays(model.id))) return false;
   const asked = new Set(fields(provider).map((f) => f.name));
   const template = model.api ?? provider.api ?? "";
   return [...template.matchAll(/\$\{(\w+)\}/g)].every(([, name]) => asked.has(name!));
@@ -182,17 +200,42 @@ export function kind(provider: CatalogProvider): "plan" | "local" | undefined {
   return /^https?:\/\/(127\.0\.0\.1|localhost)\b/.test(provider.api ?? "") ? "local" : undefined;
 }
 
-/** Whether a model costs nothing: its price says so, or its name does (one newer than the catalog). */
+/** Whether a model costs nothing: its price says so, or its name when its price isn't known (newer than the catalog). */
 export const isFree = (provider: CatalogProvider, model: CatalogModel) =>
-  kind(provider) === undefined && (model.free === true || FREE_ID.test(model.id));
+  kind(provider) === undefined && (model.free ?? FREE_ID.test(model.id));
 
-/** The address with its ${NAMES} filled in from the settings. */
+/** The address with its ${NAMES} filled in from the settings ([checked] by then). */
 function address(template: string, settings: Settings): string {
   return template.replaceAll(/\$\{(\w+)\}/g, (_, name: string) => {
     const value = settings[name]?.trim();
     if (!value) throw new ProviderError("missing_setting", `${label(name, false)} is missing`);
-    return value;
+    return name.endsWith("_URL") ? value.replace(/\/+$/, "") : value;
   });
+}
+
+/**
+ * The settings that aren't secret end up in the address the key goes to: one that holds more than a name (a region, a
+ * resource, an account) could send it elsewhere. Only where the whole address is asked for is an address taken.
+ */
+function checked(provider: CatalogProvider, settings: Settings): void {
+  for (const { name, label, secret } of fields(provider)) {
+    const value = settings[name]?.trim();
+    if (secret || !value) continue;
+    if (name.endsWith("_URL") ? !isPlace(value) : !/^\w([\w.-]*\w)?$/.test(value))
+      throw new ProviderError(
+        "invalid_setting",
+        `${provider.name}: ${label} ${name.endsWith("_URL") ? "must be an https address" : "takes only letters, digits, dots and dashes"}`,
+      );
+  }
+}
+
+function isPlace(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash;
+  } catch {
+    return false;
+  }
 }
 
 /** The address of [provider]'s own list of models, for those that speak the usual API; null for the others. */
@@ -241,15 +284,27 @@ export function keyOf(provider: CatalogProvider, settings: Settings): string | f
     if (!value && !field.optional)
       throw new ProviderError("missing_setting", `${provider.name}: ${field.label} is missing`);
   }
+  checked(provider, settings);
   const field = fields(provider).find((f) => f.secret);
   return (field && settings[field.name]?.trim()) || false;
 }
 
+/** The secrets among [settings], as they could come back in what a provider says. */
+export function secrets(provider: CatalogProvider, settings: Settings): string[] {
+  return fields(provider)
+    .filter((f) => f.secret)
+    .map((f) => settings[f.name]?.trim() ?? "")
+    .filter((s) => s.length > 0)
+    .flatMap((s) => [s, encodeURIComponent(s)]);
+}
+
 /** The model of [provider] to ask, set up with the user's [settings]. */
 export function route(provider: CatalogProvider, model: CatalogModel, settings: Settings): LanguageModel {
-  const npm = model.npm ?? provider.npm;
+  const npm = npmOf(provider, model);
   const make = MAKE[npm];
   if (!make) throw new ProviderError("unsupported_provider", `${provider.name} isn't supported (${npm})`);
+  if (IN_ADDRESS.has(npm) && strays(model.id))
+    throw new ProviderError("invalid_model", `${provider.name} has no model called ${model.id}`);
   const key = keyOf(provider, settings);
   const template = model.api ?? provider.api ?? COMPATIBLE[npm];
   return make({ provider, model, key, api: template && address(template, settings), settings });

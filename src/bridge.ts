@@ -2,15 +2,20 @@
 // iframe. Everything is JSON text over one port, both ways. The app does the networking: a page may not reach most
 // providers (CORS), and this way the app sees every address contacted.
 //
-//   app → library   { t: "call", id, method: "providers" | "models" | "check" | "refresh" | "chat", args }   { t: "cancel", id }
+//   app → library   { t: "call", id, method: "providers" | "models" | "check" | "refresh" | "chat" | "ping", args }
+//                   { t: "cancel", id }
 //   library → app   { t: "started", id } at once (none: the page is gone, the app makes another), then
 //                   { t: "value", id, value } once, or { t: "chunk", id, value }… then { t: "done", id };
 //                   { t: "error", id, error: { code, message, status?, retryable?, retryAfterMs? } }
-//   library → app   { t: "fetch", id, url, method, headers: [[name, value]…], body: base64 | null }   { t: "abort", id }
+//   library → app   { t: "fetch", id, call, url, method, headers: [[name, value]…], body: base64 | null }
+//                   { t: "abort", id }
 //   app → library   { t: "head", id, status, headers }, { t: "data", id, data: base64 }…, { t: "end", id };
 //                   { t: "fail", id, message }
 //
-// Ids are the asker's: calls and fetches count apart. In a page, the first message of all is the catalog (webview.ts).
+// Ids are the asker's: calls and fetches count apart, and `call` is the call a fetch is for, so an app that stops one can
+// stop its requests itself. The app must not follow redirects: some of the headers that hold a key would go along. "ping"
+// answers true: a page may stop answering without a word, in the middle of a chat too. In a page, the first message of all
+// is the catalog (webview.ts).
 
 import type { Catalog } from "./catalog.ts";
 import { ChatError, type ChatRequest, createProviders, ProviderError, type Settings } from "./index.ts";
@@ -43,7 +48,15 @@ export type ToApp =
   | { t: "chunk"; id: string; value: unknown }
   | { t: "done"; id: string }
   | { t: "error"; id: string; error: BridgeError }
-  | { t: "fetch"; id: string; url: string; method: string; headers: [string, string][]; body: string | null }
+  | {
+      t: "fetch";
+      id: string;
+      call: string;
+      url: string;
+      method: string;
+      headers: [string, string][];
+      body: string | null;
+    }
   | { t: "abort"; id: string };
 
 function toBase64(bytes: Uint8Array): string {
@@ -85,58 +98,72 @@ export function serve(port: Port, catalog: Catalog): void {
   const fetches = new Map<string, Fetching>();
   let count = 0;
 
-  const viaApp: typeof fetch = async (input, init) => {
-    const request = new Request(input, init);
-    request.signal.throwIfAborted();
-    const body = request.body ? toBase64(new Uint8Array(await request.arrayBuffer())) : null;
-    const id = String(count++);
-    return await new Promise<Response>((resolve, reject) => {
-      let stream: ReadableStreamDefaultController<Uint8Array<ArrayBuffer>> | undefined;
-      const over = () => {
-        fetches.delete(id);
-        request.signal.removeEventListener("abort", stop);
-      };
-      const stop = () => {
-        if (!fetches.has(id)) return;
-        over();
-        post({ t: "abort", id });
-        const why = request.signal.reason;
-        reject(why);
-        stream?.error(why);
-      };
-      fetches.set(id, {
-        head(status, headers) {
-          const content = EMPTY.has(status)
-            ? null
-            : new ReadableStream<Uint8Array<ArrayBuffer>>({
-                start: (c) => {
-                  stream = c;
-                },
-                cancel: () => {
-                  if (!fetches.has(id)) return;
-                  over();
-                  post({ t: "abort", id });
-                },
-              });
-          resolve(new Response(content, { status, headers }));
-        },
-        data: (bytes) => stream?.enqueue(bytes),
-        end() {
+  /** The app's network, for one [call]. */
+  const viaApp =
+    (call: string): typeof fetch =>
+    async (input, init) => {
+      const request = new Request(input, init);
+      request.signal.throwIfAborted();
+      const body = request.body ? toBase64(new Uint8Array(await request.arrayBuffer())) : null;
+      request.signal.throwIfAborted(); // stopped while a big one was read
+      const id = String(count++);
+      return await new Promise<Response>((resolve, reject) => {
+        let stream: ReadableStreamDefaultController<Uint8Array<ArrayBuffer>> | undefined;
+        const over = () => {
+          fetches.delete(id);
+          request.signal.removeEventListener("abort", stop);
+        };
+        const stop = () => {
+          if (!fetches.has(id)) return;
           over();
-          stream?.close();
-        },
-        fail(error) {
-          over();
-          reject(error);
-          stream?.error(error);
-        },
+          post({ t: "abort", id });
+          const why = request.signal.reason;
+          reject(why);
+          stream?.error(why);
+        };
+        fetches.set(id, {
+          head(status, headers) {
+            if (stream) return;
+            const content = EMPTY.has(status)
+              ? null
+              : new ReadableStream<Uint8Array<ArrayBuffer>>({
+                  start: (c) => {
+                    stream = c;
+                  },
+                  cancel: () => {
+                    if (!fetches.has(id)) return;
+                    over();
+                    post({ t: "abort", id });
+                  },
+                });
+            resolve(new Response(content, { status, headers }));
+          },
+          data: (bytes) => stream?.enqueue(bytes),
+          end() {
+            over();
+            stream?.close();
+            reject(new TypeError("The answer ended before it began")); // (nothing, once there was a head)
+          },
+          fail(error) {
+            over();
+            reject(error);
+            stream?.error(error);
+          },
+        });
+        request.signal.addEventListener("abort", stop);
+        post({
+          t: "fetch",
+          id,
+          call,
+          url: request.url,
+          method: request.method,
+          headers: [...request.headers],
+          body,
+        });
       });
-      request.signal.addEventListener("abort", stop);
-      post({ t: "fetch", id, url: request.url, method: request.method, headers: [...request.headers], body });
-    });
-  };
+    };
 
-  const library = createProviders({ catalog, fetch: viaApp });
+  let list = catalog;
   const calls = new Map<string, AbortController>();
 
   const call = async (id: string, method: string, args: unknown[]) => {
@@ -144,8 +171,12 @@ export function serve(port: Port, catalog: Catalog): void {
     calls.set(id, controller);
     post({ t: "started", id });
     const { signal } = controller;
+    const library = createProviders({ catalog: list, fetch: viaApp(id) });
     try {
       switch (method) {
+        case "ping":
+          post({ t: "value", id, value: true });
+          break;
         case "providers":
           post({ t: "value", id, value: library.providers() });
           break;
@@ -165,7 +196,8 @@ export function serve(port: Port, catalog: Catalog): void {
         }
         case "refresh":
           // as text: the app keeps it as it is, and starts the library with it next time
-          post({ t: "value", id, value: JSON.stringify(await library.refresh(signal)) });
+          list = await library.refresh(signal);
+          post({ t: "value", id, value: JSON.stringify(list) });
           break;
         case "chat": {
           const [provider, settings, body] = args as [string, Settings, ChatRequest & { model: string }];
@@ -185,6 +217,19 @@ export function serve(port: Port, catalog: Catalog): void {
       });
     } finally {
       calls.delete(id);
+      controller.abort(); // a request it no longer needs
+    }
+  };
+
+  /** What the app says of a fetch; when it makes no sense, the fetch fails rather than wait for more. */
+  const heard = (id: string, tell: (f: Fetching) => void) => {
+    const f = fetches.get(id);
+    if (!f) return;
+    try {
+      tell(f);
+    } catch (e) {
+      f.fail(new TypeError(e instanceof Error ? e.message : String(e)));
+      post({ t: "abort", id });
     }
   };
 
@@ -198,10 +243,10 @@ export function serve(port: Port, catalog: Catalog): void {
         calls.get(m.id)?.abort(new Error("Cancelled"));
         break;
       case "head":
-        fetches.get(m.id)?.head(m.status, m.headers);
+        heard(m.id, (f) => f.head(m.status, m.headers));
         break;
       case "data":
-        fetches.get(m.id)?.data(fromBase64(m.data));
+        heard(m.id, (f) => f.data(fromBase64(m.data)));
         break;
       case "end":
         fetches.get(m.id)?.end();

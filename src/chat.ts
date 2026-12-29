@@ -101,12 +101,21 @@ const text = (content: ChatMessage["content"]): string =>
     ? content
     : (content ?? []).map((p) => (p.type === "text" ? p.text : "")).join("");
 
+const PICTURES: Record<string, string> = { png: "image/png", gif: "image/gif", webp: "image/webp" };
+
+/** A picture, or the address of one: its type isn't in an address, and has to be said for it to go as a picture. */
+function picture(url: string): UserPart {
+  if (!/^https?:/i.test(url)) return { type: "media", media: url };
+  const ending = /\.(\w+)(?:[?#]|$)/.exec(url)?.[1]?.toLowerCase() ?? "";
+  return { type: "media", media: url, mediaType: PICTURES[ending] ?? "image/jpeg" };
+}
+
 function part(p: ContentPart): UserPart {
   switch (p.type) {
     case "text":
       return { type: "text", text: p.text };
     case "image_url":
-      return { type: "media", media: typeof p.image_url === "string" ? p.image_url : p.image_url.url };
+      return picture(typeof p.image_url === "string" ? p.image_url : p.image_url.url);
     case "input_audio": {
       const type = p.input_audio.format === "mp3" ? "audio/mpeg" : `audio/${p.input_audio.format}`;
       return { type: "media", media: `data:${type};base64,${p.input_audio.data}` };
@@ -130,18 +139,21 @@ function parsed(json: string): unknown {
 }
 
 interface State {
-  /** Who it is for: another provider or API can't read it. */
+  /** Who it is for: another provider, API or model isn't given it. */
   for: string;
   content: readonly unknown[];
 }
 
-const stateFor = (model: LanguageModel) => `${model.provider}/${model.api.name}`;
+/** The provider by its name here: several share an API, and what one gave (its model's thinking) isn't the others'. */
+const stateFor = ({ provider, model, entry }: Target) =>
+  JSON.stringify([2, provider.id, model.api.name, entry.id]);
 
 /**
- * What was kept with an answer, when it's this model's API's and still says what the message says: an app may have
- * dropped a call since (then it's rebuilt from the message), or shortened its arguments (then those are taken).
+ * What was kept with an answer, when it's for who is asked now and still says what the message says: an app may have
+ * edited its text or dropped a call since (then it's rebuilt from the message), or shortened a call's arguments (then
+ * those are taken).
  */
-function state(message: ChatMessage, model: LanguageModel): readonly unknown[] | null {
+function state(message: ChatMessage, to: Target): readonly unknown[] | null {
   if (!message.provider_state) return null;
   let kept: State;
   try {
@@ -149,21 +161,32 @@ function state(message: ChatMessage, model: LanguageModel): readonly unknown[] |
   } catch {
     return null;
   }
-  if (kept.for !== stateFor(model) || !Array.isArray(kept.content)) return null;
-  const calls = new Map((message.tool_calls ?? []).map((c) => [c.id, c.function.arguments]));
-  const parts = kept.content as { type: string; id?: string }[];
-  const own = parts.filter((p) => p.type === "tool-call");
-  if (own.length !== calls.size || own.some((p) => !calls.has(p.id ?? ""))) return null;
+  if (kept?.for !== stateFor(to) || !Array.isArray(kept.content)) return null;
+  const said = message.tool_calls ?? [];
+  const calls = new Map(said.map((c) => [c.id, c.function.arguments]));
+  const parts = kept.content as {
+    type: string;
+    id?: string;
+    name?: string;
+    text?: string;
+    providerExecuted?: boolean;
+  }[];
+  const own = parts.filter((p) => p.type === "tool-call" && !p.providerExecuted);
+  if (
+    own.length !== said.length ||
+    own.some((p, i) => p.id !== said[i]!.id || p.name !== said[i]!.function.name)
+  )
+    return null;
+  // (an app may trim it)
+  const words = parts.map((p) => (p.type === "text" ? p.text : "")).join("");
+  if (words.trim() !== text(message.content).trim()) return null;
   return parts.map((p) =>
-    p.type === "tool-call" ? { ...p, input: parsed(calls.get(p.id ?? "") ?? "") } : p,
+    p.type === "tool-call" && !p.providerExecuted ? { ...p, input: parsed(calls.get(p.id ?? "") ?? "") } : p,
   );
 }
 
 /** The conversation as the library takes it: the instructions apart, then the messages. */
-function conversation(
-  messages: ChatMessage[],
-  model: LanguageModel,
-): { system: string; messages: Message[] } {
+function conversation(messages: ChatMessage[], to: Target): { system: string; messages: Message[] } {
   const system: string[] = [];
   const out: unknown[] = [];
   const names = new Map<string, string>();
@@ -183,7 +206,7 @@ function conversation(
       case "assistant": {
         for (const c of m.tool_calls ?? []) names.set(c.id, c.function.name);
         const said = text(m.content);
-        const content = state(m, model) ?? [
+        const content = state(m, to) ?? [
           ...(said ? [{ type: "text", text: said }] : []),
           ...(m.tool_calls ?? []).map((c) => ({
             type: "tool-call",
@@ -229,26 +252,31 @@ export interface Target {
 }
 
 /** The library's request for [body]. */
-export function request(body: ChatRequest, { model, provider, entry }: Target): LLMRequestInput {
+export function request(body: ChatRequest, to: Target): LLMRequestInput {
+  const { model, provider, entry } = to;
   const extra = Object.fromEntries(Object.entries(body).filter(([k, v]) => !KNOWN.has(k) && v !== undefined));
-  const native = {
-    ...(model.api.name === "chat-completions" && extra),
-    ...thinking(body.reasoning_effort, model, provider, entry),
-  };
   const choice = body.tool_choice;
   const maxTokens = body.max_completion_tokens ?? body.max_tokens;
-  const { system, messages } = conversation(body.messages, model);
+  const native = {
+    ...(model.api.name === "chat-completions" && extra),
+    ...thinking(body.reasoning_effort, model, provider, entry, maxTokens),
+  };
+  const { system, messages } = conversation(body.messages, to);
+  // Bedrock has no way to say "no tools now": they're left out, unless the chat used some (it wants them there then)
+  const without =
+    choice === "none" && model.api.name === "converse" && !body.messages.some((m) => m.tool_calls?.length);
   return {
     model,
     messages,
     ...(system && { system }),
-    ...(body.tools?.length && {
-      tools: body.tools.map((t) => ({
-        name: t.function.name,
-        description: t.function.description ?? "",
-        inputSchema: t.function.parameters ?? { type: "object", properties: {} },
-      })),
-    }),
+    ...(body.tools?.length &&
+      !without && {
+        tools: body.tools.map((t) => ({
+          name: t.function.name,
+          description: t.function.description ?? "",
+          inputSchema: t.function.parameters ?? { type: "object", properties: {} },
+        })),
+      }),
     ...(choice && {
       toolChoice: typeof choice === "string" ? choice : { type: "tool", name: choice.function.name },
     }),
@@ -297,6 +325,7 @@ const CODES: Record<string, string> = {
   Timeout: "timeout",
   Network: "network",
   Unsupported: "unsupported",
+  Incomplete: "provider",
 };
 
 export function chatError(e: unknown): unknown {
@@ -378,8 +407,11 @@ export async function* chat(
           const { reason } = e;
           if (reason === "error")
             throw new ChatError("provider", e.detail ?? "The provider stopped with an error");
+          // (Gemini always gives its reason: without one, the answer was cut on its way)
+          if (reason === "unknown" && e.raw === undefined && model.api.name === "generate-content")
+            throw new ChatError("provider", "The answer was cut before its end", { retryable: true });
           const content = e.message?.content ?? [];
-          const kept = JSON.stringify({ for: stateFor(model), content } satisfies State);
+          const kept = JSON.stringify({ for: stateFor(to), content } satisfies State);
           const u = e.usage;
           yield {
             // (text alone needs nothing kept: the message says it all)

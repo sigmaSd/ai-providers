@@ -99,3 +99,32 @@ test("refresh: a list that's no list, or an error, changes nothing", async () =>
     expect(await ids(ai, "one")).toEqual(["old"]);
   }
 });
+
+test("refresh: a price beats a name, and entries that are none are left out", async () => {
+  const list = source();
+  Object.assign(list.one.models, {
+    dear: listed("dear-free", { cost: { input: 5, output: 9 } }),
+    unpriced: listed("new:free", { cost: undefined }),
+    noid: { name: "No id" },
+    nothing: null,
+    odd: listed("odd", { limit: { context: "a lot" } }),
+  });
+  const ai = answering({ ...list, junk: null, more: { id: "more" } });
+  await ai.refresh();
+  const models = new Map((await ai.models("one")).map((m) => [m.id, m]));
+  expect([...models.keys()]).toEqual(["new", "dear-free", "new:free", "odd"]);
+  expect(models.get("dear-free")!.free).toBeUndefined();
+  expect(models.get("new:free")!.free).toBe(true);
+  expect(models.get("odd")!.context).toBeUndefined();
+});
+
+test("refresh: a list with most models gone isn't taken", async () => {
+  const many = Array.from({ length: 9 }, (_, i) => ({ id: `m${i}` }));
+  const [one, two] = known.providers;
+  const ai = createProviders({
+    catalog: { ...known, providers: [{ ...one!, models: many }, two!] },
+    fetch: async () => Response.json(source()),
+  });
+  await expect(ai.refresh()).rejects.toThrow("no usable list");
+  expect(await ids(ai, "one")).toHaveLength(9);
+});

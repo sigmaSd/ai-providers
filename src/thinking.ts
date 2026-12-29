@@ -48,15 +48,20 @@ export function efforts(provider: CatalogProvider, entry: CatalogModel): string[
   ];
 }
 
+/** The fewest tokens Claude thinks with; the answer's limit counts them, so it has to be above. */
+const CLAUDE_LEAST = 1024;
+
 /**
  * The provider's own options for [effort]; none when it wasn't said, or the model has no such thing, so the provider
- * decides. "none" on a model that can't stop thinking is its least effort.
+ * decides. "none" on a model that can't stop thinking is its least effort. [maxTokens], the answer's limit, comes
+ * first: a model that couldn't think within it doesn't.
  */
 export function thinking(
   effort: string | undefined,
   model: LanguageModel,
   provider: CatalogProvider,
   entry: CatalogModel,
+  maxTokens?: number,
 ): Record<string, unknown> {
   const can = entry.thinking;
   const choices = efforts(provider, entry);
@@ -67,8 +72,15 @@ export function thinking(
   switch (model.api.name) {
     case "messages":
     case "converse":
+      // Bedrock's other models take an effort alone; Nova takes no limit at its highest one, so it's kept below
+      if (model.api.name === "converse" && !/claude/i.test(entry.id)) {
+        if (effort === "high" && maxTokens !== undefined && /\bamazon\.nova-/.test(entry.id))
+          effort = "medium";
+        return can.efforts?.includes(effort) ? { effort } : {};
+      }
       if (off) return { thinking: { type: "disabled" } };
       if (can.efforts) return { thinking: { type: "adaptive" }, ...(named && { effort }) };
+      if (maxTokens !== undefined && maxTokens <= CLAUDE_LEAST) return { thinking: { type: "disabled" } };
       return { thinking: { type: "enabled", budgetTokens: budget(effort, can.budget ?? [1024, 0]) } };
     case "generate-content":
       if (named) return { thinkingConfig: { includeThoughts: true, thinkingLevel: effort } };
