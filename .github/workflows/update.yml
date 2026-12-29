@@ -1,0 +1,128 @@
+# Every Monday: does the library still work with opencode's newest version and today's models.dev list?
+#   it does, and opencode's library has a new version   → a pull request with both, to merge by hand
+#   it doesn't                                          → an issue with the error (a comment on it while it stays open),
+#                                                         closed by the first run that works again
+#
+# Two jobs, as the first runs code nobody here has read yet: it can only read the repository, and hands over a patch.
+# The second runs none of that code, and takes from the patch only the three files an update changes.
+#
+# A version is taken 3 days after its release at the earliest (pnpm-workspace.yaml, minimumReleaseAge). The second job
+# needs Settings → Actions → General → "Allow GitHub Actions to create and approve pull requests". GitHub turns the
+# schedule off after 60 days without a commit, and writes to say so.
+# Actions are pinned by commit (supply-chain safety), with their version in a comment.
+name: Update
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: update
+jobs:
+  try:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      from: ${{ steps.versions.outputs.from }}
+      to: ${{ steps.versions.outputs.to }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1 (pnpm version: package.json packageManager)
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Today's list, and the newest version
+        id: versions
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          exec > >(tee -a "$RUNNER_TEMP/out/log.txt") 2>&1
+          version() { node -p 'require("./package.json").dependencies["@opencode/ai"]'; }
+          from=$(version)
+          node tools/catalog.ts
+          pnpm update --latest @opencode/ai
+          to=$(version)
+          echo "@opencode/ai $from → $to"
+          echo "from=$from" >> "$GITHUB_OUTPUT"
+          echo "to=$to" >> "$GITHUB_OUTPUT"
+          git diff --binary -- package.json pnpm-lock.yaml src/catalog.json > "$RUNNER_TEMP/out/update.patch"
+      - name: Does everything still work?
+        run: |
+          exec > >(tee -a "$RUNNER_TEMP/out/log.txt") 2>&1
+          pnpm exec vp check && pnpm exec vp test && pnpm pack
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: update
+          path: ${{ runner.temp }}/out
+          if-no-files-found: ignore
+          retention-days: 14
+
+  tell:
+    needs: try
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # the pull request's branch
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      TITLE: The weekly update doesn't work
+      FROM: ${{ needs.try.outputs.from }}
+      TO: ${{ needs.try.outputs.to }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true # (it failed before there was one)
+        with:
+          name: update
+          path: ${{ runner.temp }}/out
+      - name: It doesn't work, an issue
+        if: needs.try.result != 'success'
+        run: |
+          {
+            echo "With @opencode/ai ${TO:-?} (now: ${FROM:-?}) and today's models.dev list, [this run]($RUN) failed. Its last lines:"
+            echo
+            echo '~~~~~~text'
+            tail -n 60 "$RUNNER_TEMP/out/log.txt" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g; s/~~~~~~/~ ~ ~/g' | cut -c1-400 || true
+            echo '~~~~~~'
+          } > "$RUNNER_TEMP/body.md"
+          open=$(gh issue list --state open --search "in:title \"$TITLE\"" --json number --jq '.[0].number // empty')
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh issue create --title "$TITLE" --body-file "$RUNNER_TEMP/body.md"
+          fi
+      - name: It works again, the issue is closed
+        if: needs.try.result == 'success'
+        run: |
+          for n in $(gh issue list --state open --search "in:title \"$TITLE\"" --json number --jq '.[].number'); do
+            gh issue close "$n" --comment "[This run]($RUN) works."
+          done
+      - name: A new version that works, a pull request
+        if: needs.try.result == 'success' && needs.try.outputs.from != needs.try.outputs.to
+        run: |
+          git apply --include=package.json --include=pnpm-lock.yaml --include=src/catalog.json "$RUNNER_TEMP/out/update.patch"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c update/opencode-ai
+          git commit -qam "opencode's library $TO, and today's list of models"
+          git push -f origin update/opencode-ai
+          title="Update opencode's library to $TO"
+          body="@opencode/ai $FROM → $TO, and the models.dev list of today. Checked, tested and packed in [this run]($RUN).
+
+          What changed in it: https://github.com/anomalyco/opencode/commits/dev/packages/ai"
+          body=$(echo "$body" | sed 's/^ *//')
+          if [ -n "$(gh pr list --head update/opencode-ai --state open --json number --jq '.[].number')" ]; then
+            gh pr edit update/opencode-ai --title "$title" --body "$body"
+          else
+            gh pr create --head update/opencode-ai --title "$title" --body "$body"
+          fi

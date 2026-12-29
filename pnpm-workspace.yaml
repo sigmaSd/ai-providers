@@ -1,0 +1,23 @@
+# pnpm's settings for this project (supply-chain safety):
+# - a version published less than 3 days ago is not installed (time for a bad release to be caught);
+# - no dependency here runs an install script.
+minimumReleaseAge: 4320
+
+# Vite+ bundles Vite and Vitest: packages asking for them get those same copies
+overrides:
+  vite@*: "catalog:"
+  vitest@*: "catalog:"
+catalog:
+  # vite-plus 1.12.0 (2026-12-24) bundles these Vite and Vitest
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.5000
+  vite-plus: 1.12.0
+  vitest: 5.1.2
+
+# `vp update --latest` takes every package to its latest major, except these: @types/node describes the Node that
+# runs the code, and Vite+ and the Vite and Vitest it bundles move together with `vp migrate`.
+updateConfig:
+  ignoreDependencies:
+    - "@types/node"
+    - vite-plus
+    - vite
+    - vitest

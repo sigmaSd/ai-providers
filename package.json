@@ -1,0 +1,76 @@
+{
+  "name": "@sigmasd/ai-providers",
+  "version": "0.1.0",
+  "description": "Any AI provider through one chat format: pick a provider, list its models, chat. Runs in Node, in a browser and in an Android WebView.",
+  "keywords": [
+    "ai",
+    "anthropic",
+    "chat",
+    "gemini",
+    "llm",
+    "openai",
+    "openrouter",
+    "providers",
+    "webview"
+  ],
+  "homepage": "https://github.com/sigmaSd/ai-providers",
+  "bugs": "https://github.com/sigmaSd/ai-providers/issues",
+  "license": "MIT",
+  "author": "sigmaSd",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sigmaSd/ai-providers.git"
+  },
+  "files": [
+    "dist",
+    "src/catalog.json",
+    "types",
+    "README.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./bridge": "./src/bridge.ts",
+    "./catalog.json": {
+      "types": "./types/catalog.d.mts",
+      "default": "./src/catalog.json"
+    },
+    "./webview.js": "./dist/webview.js"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "./bridge": {
+        "types": "./dist/bridge.d.mts",
+        "default": "./dist/bridge.mjs"
+      },
+      "./catalog.json": {
+        "types": "./types/catalog.d.mts",
+        "default": "./src/catalog.json"
+      },
+      "./webview.js": "./dist/webview.js"
+    },
+    "access": "public"
+  },
+  "scripts": {
+    "catalog": "node tools/catalog.ts",
+    "prepack": "vp pack"
+  },
+  "dependencies": {
+    "@opencode/ai": "2.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "buffer": "^6.0.3",
+    "typescript": "^7.1.2",
+    "vite-plus": "catalog:"
+  },
+  "engines": {
+    "node": ">=24.11"
+  },
+  "packageManager": "pnpm@12.24.0"
+}
