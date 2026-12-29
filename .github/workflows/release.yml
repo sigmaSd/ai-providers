@@ -1,8 +1,8 @@
 # A v* tag (v0.1.0, matching package.json's version): checked and tested, a GitHub release made with the notes written
 # by hand for it (docs/releases/<tag>.md: no notes, no release) and the package attached, then published to npm while
 # the repository variable NPM_PUBLISH is true. npm must trust this workflow first (npmjs.com → the package → Settings →
-# Trusted Publisher: GitHub Actions, sigmaSd/ai-providers, release.yml), so no npm token is stored here; the very first
-# version is published by hand, as npm has no package to set that up on before.
+# Trusted Publisher: GitHub Actions, sigmaSd/ai-providers, release.yml), so no npm token is stored here; 0.1.0 was
+# published by hand, as npm has no package to set that up on before.
 # Actions are pinned by commit (supply-chain safety), with their version in a comment.
 name: Release
 on:
@@ -37,8 +37,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/*.tgz dist/webview.js dist/webview.LICENSES.txt \
-            --title "ai-providers ${GITHUB_REF_NAME#v}" --notes-file "docs/releases/$GITHUB_REF_NAME.md"
+          # It may be there already: the job run again after npm refused the package
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "$GITHUB_REF_NAME has its release already"
+          else
+            gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/*.tgz dist/webview.js dist/webview.LICENSES.txt \
+              --title "ai-providers ${GITHUB_REF_NAME#v}" --notes-file "docs/releases/$GITHUB_REF_NAME.md"
+          fi
       - name: Publish to npm
         if: vars.NPM_PUBLISH == 'true'
         run: |
