@@ -352,3 +352,22 @@ test("free: what costs nothing, not what comes with a plan, runs at home, or bil
   expect(by.get("lmstudio")).toMatchObject({ kind: "local", free: 0 });
   expect(await free("zai-coding-plan")).toEqual([]);
 });
+
+test("free models a provider keeps for its own app are left out, bundled or live, and the others stay", async () => {
+  const rows = ["big-pickle", "hy4-flash-free", "brand-new-free", "gpt-6.3-astra", "brand-new"];
+  const ai = createProviders({
+    catalog,
+    fetch: async () => Response.json({ data: rows.map((id) => ({ id })) }),
+  });
+  const settings = { OPENCODE_API_KEY: "KEY" };
+  const listed = catalog.providers.find((p) => p.id === "opencode")!.models.map((m) => m.id);
+  expect(listed).toContain("big-pickle");
+  const ids = (await ai.models("opencode", settings)).map((m) => m.id);
+  expect(ids.length).toBeGreaterThan(20);
+  expect(ids.filter((id) => id === "big-pickle" || id.endsWith("-free"))).toEqual([]);
+  const live = (await ai.models("opencode", settings, {})).map((m) => m.id);
+  expect(live).toEqual(["gpt-6.3-astra", "brand-new"]);
+  expect(ai.providers().find((p) => p.id === "opencode")).toMatchObject({ free: 0, models: ids.length });
+  // OpenRouter answers its own to any app
+  expect((await ai.models("openrouter")).some((m) => m.id.endsWith(":free"))).toBe(true);
+});

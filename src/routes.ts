@@ -74,6 +74,13 @@ const FREE_ID = /[/:-]free$/;
 export const openToAll = (provider: CatalogProvider, settings: Settings) =>
   KEYLESS.has(provider.id) && !keyOf(provider, settings) ? (id: string) => FREE_ID.test(id) : undefined;
 
+/** Providers that answer their free models to their own app alone (opencode.ai/docs/zen: "Free-tier chat models require OpenCode"). */
+const OWN_APP = new Set(["opencode"]);
+
+/** Whether [provider] refuses [model] to any app but its own; one the catalog doesn't know goes by its name. */
+export const reserved = (provider: CatalogProvider, model: CatalogModel) =>
+  OWN_APP.has(provider.id) && isFree(provider, model);
+
 /** Providers whose own package only wraps the usual chat API, and its address. */
 const COMPATIBLE: Record<string, string> = {
   "@ai-sdk/perplexity": "https://api.perplexity.ai",
@@ -181,8 +188,12 @@ const IN_ADDRESS = new Set(["@ai-sdk/google", "@ai-sdk/google-vertex", "@ai-sdk/
 /** Whether an id could change the address it's put in. */
 const strays = (id: string) => /[?#%\\\s]|(^|\/)\.{1,2}(\/|$)/.test(id);
 
-/** Whether [model] of [provider] can be used here: its API is known, and its address needs nothing fields() doesn't ask. */
+/**
+ * Whether [model] of [provider] can be used here: its API is known, its address needs nothing fields() doesn't ask, and
+ * the provider answers it to other apps than its own.
+ */
 export function supported(provider: CatalogProvider, model: CatalogModel): boolean {
+  if (reserved(provider, model)) return false;
   const npm = npmOf(provider, model);
   if (!(npm in MAKE) || (IN_ADDRESS.has(npm) && strays(model.id))) return false;
   const asked = new Set(fields(provider).map((f) => f.name));

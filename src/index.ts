@@ -20,6 +20,7 @@ import {
   listing,
   openToAll,
   ProviderError,
+  reserved,
   route,
   secrets,
   type Settings,
@@ -163,8 +164,15 @@ export function createProviders(options: Options) {
       }
       const list = (await response.json()) as { data?: { id: string }[] } | { id: string }[];
       const rows = Array.isArray(list) ? list : (list.data ?? []);
-      const details = new Map(known.map((m) => [m.id, m]));
-      return open(rows.map((r) => info(provider, details.get(r.id) ?? { id: r.id })));
+      // (with those left out of [known], so that what the catalog says of them counts)
+      const details = new Map(provider.models.map((m) => [m.id, m]));
+      const usableHere = new Set(known);
+      return open(
+        rows
+          .map((r) => details.get(r.id) ?? { id: r.id })
+          .filter((m) => !reserved(provider, m))
+          .map((m) => info(provider, usableHere.has(m) ? m : { id: m.id })),
+      );
     },
 
     /**
